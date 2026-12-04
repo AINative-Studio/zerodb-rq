@@ -30,6 +30,15 @@ def _mock_response(rows=None, status_code=200):
     return resp
 
 
+def _mock_response_data(rows=None, status_code=200):
+    """Like _mock_response but under the real API's `data` key."""
+    resp = MagicMock()
+    resp.status_code = status_code
+    resp.json.return_value = {"data": rows or []}
+    resp.raise_for_status = MagicMock()
+    return resp
+
+
 def _make_queue(name="test"):
     """Create a Queue with credentials pre-set, skipping auto-provision."""
     with patch("zerodb_rq.queue.resolve_credentials",
@@ -89,6 +98,128 @@ class TestJob:
 # ---------------------------------------------------------------------------
 # Queue tests
 # ---------------------------------------------------------------------------
+
+class TestUrlScoping:
+    """core#11353: the real API is project-scoped
+    (/api/v1/projects/{project_id}/database/tables/{table}/...). The flat
+    /api/v1/public/tables/{project_id}/{table}/... shape used before this
+    fix does not exist and 404s against the live API."""
+
+    @patch("zerodb_rq.queue.requests")
+    @patch("zerodb_rq.queue.resolve_credentials",
+           return_value=("k", "p", "https://api.ainative.studio"))
+    def test_url_helper_is_project_scoped(self, mock_resolve, mock_requests):
+        q = Queue(name="test")
+        url = q._url("rq_jobs", "/rows")
+        assert url == (
+            "https://api.ainative.studio/api/v1/projects/p"
+            "/database/tables/rq_jobs/rows"
+        )
+        assert "/api/v1/public/tables" not in url
+
+    @patch("zerodb_rq.queue.requests")
+    @patch("zerodb_rq.queue.resolve_credentials",
+           return_value=("k", "p", "https://api.ainative.studio"))
+    def test_ensure_tables_uses_project_scoped_url(self, mock_resolve, mock_requests):
+        Queue(name="test")
+        called_urls = [c.args[0] for c in mock_requests.post.call_args_list]
+        assert "https://api.ainative.studio/api/v1/projects/p/database/tables" in called_urls
+        assert not any("/api/v1/public/tables" in u for u in called_urls)
+
+    @patch("zerodb_rq.queue.requests")
+    @patch("zerodb_rq.queue.resolve_credentials",
+           return_value=("k", "p", "https://api.ainative.studio"))
+    def test_insert_job_sends_row_data_wrapped_body(self, mock_resolve, mock_requests):
+        mock_requests.post.return_value = _mock_response()
+        q = Queue(name="test")
+        job = q.enqueue(_add, 1, 2)
+
+        last_call = mock_requests.post.call_args
+        assert last_call.args[0] == (
+            "https://api.ainative.studio/api/v1/projects/p"
+            "/database/tables/rq_jobs/rows"
+        )
+        body = last_call.kwargs["json"]
+        assert "row_data" in body
+        assert body["row_data"]["job_id"] == job.id
+
+    @patch("zerodb_rq.queue.requests")
+    @patch("zerodb_rq.queue.resolve_credentials",
+           return_value=("k", "p", "https://api.ainative.studio"))
+    def test_query_sends_mongo_style_filter(self, mock_resolve, mock_requests):
+        mock_requests.post.return_value = _mock_response([])
+        q = Queue(name="test")
+        q.count()
+
+        last_call = mock_requests.post.call_args
+        assert last_call.args[0] == (
+            "https://api.ainative.studio/api/v1/projects/p"
+            "/database/tables/rq_jobs/query"
+        )
+        assert last_call.kwargs["json"]["filter"] == {
+            "queue_name": {"$eq": "test"},
+            "status": {"$eq": Job.STATUS_QUEUED},
+        }
+
+    @patch("zerodb_rq.queue.requests")
+    @patch("zerodb_rq.queue.resolve_credentials",
+           return_value=("k", "p", "https://api.ainative.studio"))
+    def test_delete_job_uses_bulk_route(self, mock_resolve, mock_requests):
+        q = Queue(name="test")
+        q._delete_job("del-1")
+
+        call_args = mock_requests.request.call_args
+        assert call_args.args[0] == "DELETE"
+        assert call_args.args[1] == (
+            "https://api.ainative.studio/api/v1/projects/p"
+            "/database/tables/rq_jobs/rows/bulk"
+        )
+        assert call_args.kwargs["json"]["filter"] == {"job_id": {"$eq": "del-1"}}
+
+    @patch("zerodb_rq.queue.requests")
+    @patch("zerodb_rq.queue.resolve_credentials",
+           return_value=("k", "p", "https://api.ainative.studio"))
+    def test_update_job_status_uses_bulk_route_with_set_operator(self, mock_resolve, mock_requests):
+        q = Queue(name="test")
+        q._update_job_status("upd-1", Job.STATUS_STARTED)
+
+        call_args = mock_requests.put.call_args
+        assert call_args.args[0] == (
+            "https://api.ainative.studio/api/v1/projects/p"
+            "/database/tables/rq_jobs/rows/bulk"
+        )
+        body = call_args.kwargs["json"]
+        assert body["filter"] == {"job_id": {"$eq": "upd-1"}}
+        assert body["update"] == {"$set": {"status": Job.STATUS_STARTED}}
+
+    @patch("zerodb_rq.queue.requests")
+    @patch("zerodb_rq.queue.resolve_credentials",
+           return_value=("k", "p", "https://api.ainative.studio"))
+    def test_store_result_sends_row_data_wrapped_body(self, mock_resolve, mock_requests):
+        q = Queue(name="test")
+        job = Job(func=_add, args=(1, 2), job_id="res-1")
+        job.result = 3
+        job.status = Job.STATUS_FINISHED
+        q.store_result(job)
+
+        last_call = mock_requests.post.call_args
+        assert last_call.args[0] == (
+            "https://api.ainative.studio/api/v1/projects/p"
+            "/database/tables/rq_results/rows"
+        )
+        assert last_call.kwargs["json"]["row_data"]["job_id"] == "res-1"
+
+    @patch("zerodb_rq.queue.requests")
+    @patch("zerodb_rq.queue.resolve_credentials",
+           return_value=("k", "p", "https://api.ainative.studio"))
+    def test_fetch_result_unwraps_row_data(self, mock_resolve, mock_requests):
+        result_b64 = base64.b64encode(pickle.dumps(99)).decode("ascii")
+        mock_requests.post.return_value = _mock_response_data(
+            [{"row_data": {"job_id": "res-2", "result_b64": result_b64}}]
+        )
+        q = Queue(name="test")
+        assert q.fetch_result("res-2") == 99
+
 
 class TestQueue:
 

@@ -248,15 +248,13 @@ class Queue:
         requests.post(
             self._url(RESULTS_TABLE, "/rows"),
             json={
-                "rows": [
-                    {
-                        "job_id": job.id,
-                        "status": job.status,
-                        "result_b64": result_b64,
-                        "error": job.error,
-                        "ended_at": job.ended_at,
-                    }
-                ]
+                "row_data": {
+                    "job_id": job.id,
+                    "status": job.status,
+                    "result_b64": result_b64,
+                    "error": job.error,
+                    "ended_at": job.ended_at,
+                }
             },
             headers=self._headers(),
             timeout=15,
@@ -266,17 +264,17 @@ class Queue:
         """Fetch a job result. Returns the deserialized result or None."""
         resp = requests.post(
             self._url(RESULTS_TABLE, "/query"),
-            json={"filters": {"job_id": job_id}, "limit": 1},
+            json={"filter": {"job_id": {"$eq": job_id}}, "limit": 1},
             headers=self._headers(),
             timeout=15,
         )
         if resp.status_code != 200:
             return None
         data = resp.json()
-        rows = data.get("rows") or data.get("data") or []
+        rows = data.get("data") or data.get("rows") or []
         if not rows:
             return None
-        row = rows[0]
+        row = rows[0].get("row_data", rows[0])
         if row.get("result_b64"):
             return pickle.loads(base64.b64decode(row["result_b64"]))
         return None
@@ -292,8 +290,24 @@ class Queue:
             "X-Project-ID": self._project_id,
         }
 
+    # core#11353: the real API is project-scoped
+    # (/api/v1/projects/{project_id}/database/tables/{table_name}/...) --
+    # the flat /api/v1/public/tables/{project_id}/{table}{path} shape used
+    # before this fix does not exist and 404s against the live API.
     def _url(self, table, path):
-        return f"{self._base_url}/api/v1/public/tables/{self._project_id}/{table}{path}"
+        return (
+            f"{self._base_url}/api/v1/projects/{self._project_id}"
+            f"/database/tables/{table}{path}"
+        )
+
+    @staticmethod
+    def _to_mongo_filter(filters):
+        """Translate a plain field->value equality dict into the
+        MongoDB-style `filter` the real query/update/delete routes expect.
+        This store only ever emits equality filters."""
+        if not filters:
+            return {}
+        return {field: {"$eq": value} for field, value in filters.items()}
 
     def _ensure_tables(self):
         if self._table_created:
@@ -301,7 +315,7 @@ class Queue:
         for table in (JOBS_TABLE, RESULTS_TABLE):
             try:
                 requests.post(
-                    f"{self._base_url}/api/v1/public/tables/{self._project_id}",
+                    f"{self._base_url}/api/v1/projects/{self._project_id}/database/tables",
                     json={"name": table},
                     headers=self._headers(),
                     timeout=15,
@@ -313,7 +327,7 @@ class Queue:
     def _insert_job(self, job):
         requests.post(
             self._url(JOBS_TABLE, "/rows"),
-            json={"rows": [job.to_dict()]},
+            json={"row_data": job.to_dict()},
             headers=self._headers(),
             timeout=15,
         ).raise_for_status()
@@ -321,22 +335,24 @@ class Queue:
     def _get_job(self, job_id):
         resp = requests.post(
             self._url(JOBS_TABLE, "/query"),
-            json={"filters": {"job_id": job_id}, "limit": 1},
+            json={"filter": {"job_id": {"$eq": job_id}}, "limit": 1},
             headers=self._headers(),
             timeout=15,
         )
         if resp.status_code != 200:
             return None
         data = resp.json()
-        rows = data.get("rows") or data.get("data") or []
-        return rows[0] if rows else None
+        rows = data.get("data") or data.get("rows") or []
+        if not rows:
+            return None
+        return rows[0].get("row_data", rows[0])
 
     def _query_jobs(self, filters=None, order_by=None, limit=None):
         body = {}
         if filters:
-            body["filters"] = filters
+            body["filter"] = self._to_mongo_filter(filters)
         if order_by:
-            body["order_by"] = order_by
+            body["sort"] = {order_by: 1}
         if limit:
             body["limit"] = limit
         resp = requests.post(
@@ -348,23 +364,24 @@ class Queue:
         if resp.status_code != 200:
             return []
         data = resp.json()
-        return data.get("rows") or data.get("data") or []
+        rows = data.get("data") or data.get("rows") or []
+        return [r.get("row_data", r) for r in rows]
 
     def _delete_job(self, job_id):
         requests.request(
             "DELETE",
-            self._url(JOBS_TABLE, "/rows"),
-            json={"filters": {"job_id": job_id}},
+            self._url(JOBS_TABLE, "/rows/bulk"),
+            json={"filter": {"job_id": {"$eq": job_id}}},
             headers=self._headers(),
             timeout=15,
         )
 
     def _update_job_status(self, job_id, status):
         requests.put(
-            self._url(JOBS_TABLE, "/rows"),
+            self._url(JOBS_TABLE, "/rows/bulk"),
             json={
-                "filters": {"job_id": job_id},
-                "update": {"status": status},
+                "filter": {"job_id": {"$eq": job_id}},
+                "update": {"$set": {"status": status}},
             },
             headers=self._headers(),
             timeout=15,
