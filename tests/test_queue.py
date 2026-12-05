@@ -170,6 +170,112 @@ class TestQueue:
 
 
 # ---------------------------------------------------------------------------
+# Project-scoped URL tests (Refs #11353)
+# ---------------------------------------------------------------------------
+
+class TestProjectScopedUrls:
+    """The real tables API is project-scoped -- the flat
+    /api/v1/public/tables/{project_id}/... route does not exist (404s)."""
+
+    @patch("zerodb_rq.queue.requests")
+    @patch("zerodb_rq.queue.resolve_credentials",
+           return_value=("k", "p", "https://api.ainative.studio"))
+    def test_ensure_tables_uses_project_scoped_url(self, mock_resolve, mock_requests):
+        mock_requests.post.return_value = _mock_response()
+        Queue(name="test")
+
+        urls = [c.args[0] for c in mock_requests.post.call_args_list]
+        assert "https://api.ainative.studio/api/v1/projects/p/database/tables" in urls
+        assert all("/api/v1/public/" not in u for u in urls)
+
+    @patch("zerodb_rq.queue.requests")
+    @patch("zerodb_rq.queue.resolve_credentials",
+           return_value=("k", "p", "https://api.ainative.studio"))
+    def test_enqueue_uses_project_scoped_url(self, mock_resolve, mock_requests):
+        mock_requests.post.return_value = _mock_response()
+        q = Queue(name="test")
+        q.enqueue(_add, 1, 2)
+
+        urls = [c.args[0] for c in mock_requests.post.call_args_list]
+        assert (
+            "https://api.ainative.studio/api/v1/projects/p/database/"
+            "tables/rq_jobs/rows" in urls
+        )
+        assert all("/api/v1/public/" not in u for u in urls)
+
+        insert_call = next(
+            c for c in mock_requests.post.call_args_list
+            if c.args[0].endswith("/rows")
+        )
+        # Refs #11353: the real row schema nests fields under `row_data`.
+        assert "row_data" in insert_call.kwargs["json"]
+        assert insert_call.kwargs["json"]["row_data"]["func_name"].endswith("_add")
+
+    @patch("zerodb_rq.queue.requests")
+    @patch("zerodb_rq.queue.resolve_credentials",
+           return_value=("k", "p", "https://api.ainative.studio"))
+    def test_fetch_job_unwraps_real_row_data_shape(self, mock_resolve, mock_requests):
+        """Refs #11353: the real API nests fields under `row_data`."""
+        job = Job(func=_add, args=(1, 2), job_id="nested-fetch")
+        mock_requests.post.return_value = _mock_response(
+            [{"row_id": "r1", "row_data": job.to_dict()}]
+        )
+
+        q = Queue(name="test")
+        fetched = q.fetch_job("nested-fetch")
+        assert fetched is not None
+        assert fetched.id == "nested-fetch"
+
+    @patch("zerodb_rq.queue.requests")
+    @patch("zerodb_rq.queue.resolve_credentials",
+           return_value=("k", "p", "https://api.ainative.studio"))
+    def test_fetch_job_uses_mongo_style_query(self, mock_resolve, mock_requests):
+        mock_requests.post.return_value = _mock_response([])
+        q = Queue(name="test")
+        q.fetch_job("job-x")
+
+        query_calls = [
+            c for c in mock_requests.post.call_args_list
+            if c.args[0].endswith("/query")
+        ]
+        assert query_calls
+        body = query_calls[-1].kwargs["json"]
+        assert body["filter"] == {"job_id": {"$eq": "job-x"}}
+
+    @patch("zerodb_rq.queue.requests")
+    @patch("zerodb_rq.queue.resolve_credentials",
+           return_value=("k", "p", "https://api.ainative.studio"))
+    def test_delete_job_uses_rows_bulk_url(self, mock_resolve, mock_requests):
+        mock_requests.post.return_value = _mock_response()
+        q = Queue(name="test")
+        q._delete_job("job-del")
+
+        args, kwargs = mock_requests.request.call_args
+        assert args[0] == "DELETE"
+        assert args[1] == (
+            "https://api.ainative.studio/api/v1/projects/p/database/"
+            "tables/rq_jobs/rows/bulk"
+        )
+        assert kwargs["json"]["filter"] == {"job_id": {"$eq": "job-del"}}
+
+    @patch("zerodb_rq.queue.requests")
+    @patch("zerodb_rq.queue.resolve_credentials",
+           return_value=("k", "p", "https://api.ainative.studio"))
+    def test_update_job_status_uses_set_operator(self, mock_resolve, mock_requests):
+        mock_requests.post.return_value = _mock_response()
+        q = Queue(name="test")
+        q._update_job_status("job-upd", Job.STATUS_FINISHED)
+
+        url, kwargs = mock_requests.put.call_args[0][0], mock_requests.put.call_args[1]
+        assert url == (
+            "https://api.ainative.studio/api/v1/projects/p/database/"
+            "tables/rq_jobs/rows/bulk"
+        )
+        assert kwargs["json"]["filter"] == {"job_id": {"$eq": "job-upd"}}
+        assert kwargs["json"]["update"] == {"$set": {"status": Job.STATUS_FINISHED}}
+
+
+# ---------------------------------------------------------------------------
 # Worker tests
 # ---------------------------------------------------------------------------
 
