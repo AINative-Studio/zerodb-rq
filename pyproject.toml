@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "zerodb-rq"
-version = "0.1.0"
+version = "0.1.1"
 description = "Python RQ-compatible task queue backed by ZeroDB. No Redis required — auto-provisions on first use."
 readme = "README.md"
 license = "MIT"
